@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Cờ Vua AI</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;user-select:none;-webkit-tap-highlight-color:transparent}
+body{background:#1e1e2e;color:#cdd6f4;font-family:sans-serif;min-height:100vh;padding:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px}
+.row{width:100%;max-width:440px;display:flex;gap:8px}
+select,button{flex:1;background:#313244;color:#cdd6f4;border:1px solid #45475a;padding:11px 8px;border-radius:8px;font-size:14px;font-weight:600}
+#status{width:100%;max-width:440px;text-align:center;padding:10px;background:#2a2a3c;border-radius:8px;font-weight:bold}
+#board{display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);width:100%;max-width:440px;aspect-ratio:1}
+.sq{display:flex;align-items:center;justify-content:center;font-size:min(9.5vw,44px);position:relative;min-width:0;min-height:0;line-height:1}
+.l{background:#ebecd0}.d{background:#739552}.last{background:#f1ee7a}.sel{background:#f6d83b}.chk{background:#e46a6a}
+.dot::after{content:"";position:absolute;width:28%;height:28%;border-radius:50%;background:rgba(0,0,0,.28)}
+.cap::after{content:"";position:absolute;inset:4%;border:4px solid rgba(0,0,0,.28);border-radius:50%}
+.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000,0 2px 3px #000}.b{color:#181825;text-shadow:0 0 1px #fff}
+#promo{display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);align-items:center;justify-content:center;gap:10px}
+#promo button{flex:0;font-size:42px;padding:10px 16px}
+</style>
+</head>
+<body>
+<div class="row"><select id="level"></select><select id="side"><option value="w">Cầm Trắng</option><option value="b">Cầm Đen</option></select></div>
+<div id="status"></div>
+<div id="board"></div>
+<div class="row"><button id="new">Ván mới</button><button id="undo">↩ Đi lại</button><button id="flip">⇅ Xoay bàn</button></div>
+<div id="promo"></div>
+<script>
+// Bàn cờ 64 ô, ô 0 = a8. Quân trắng viết hoa, đen viết thường, '.' là ô trống.
+const FILES = 'abcdefgh';
+function fromFEN(f) {
+  const [p, t, c, e, h] = f.split(' ');
+  const b = [];
+  for (const ch of p.replace(/\//g, '')) {
+    if (ch >= '1' && ch <= '8') for (let i = 0; i < +ch; i++) b.push('.'); else b.push(ch);
+  }
+  return { b, w: t === 'w', c: c === '-' ? '' : c, e: e === '-' ? -1 : (8 - +e[1]) * 8 + FILES.indexOf(e[0]), h: +(h || 0) };
+}
+const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const isW = p => p !== '.' && p < 'a';
+const own = (p, w) => p !== '.' && isW(p) === w;
+const N = [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]];
+const D = [[1,1],[1,-1],[-1,1],[-1,-1]], O = [[1,0],[-1,0],[0,1],[0,-1]], A = D.concat(O);
+const on = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+
+function attacked(s, sq, byW) {
+  const b = s.b, r = sq >> 3, c = sq & 7;
+  const is = (rr, cc, t) => on(rr, cc) && b[rr * 8 + cc] === (byW ? t.toUpperCase() : t);
+  const pr = r + (byW ? 1 : -1);
+  if (is(pr, c - 1, 'p') || is(pr, c + 1, 'p')) return true;
+  for (const [dr, dc] of N) if (is(r + dr, c + dc, 'n')) return true;
+  for (const [dr, dc] of A) if (is(r + dr, c + dc, 'k')) return true;
+  for (const [dirs, t] of [[D, 'b'], [O, 'r']])
+    for (const [dr, dc] of dirs)
+      for (let rr = r + dr, cc = c + dc; on(rr, cc); rr += dr, cc += dc) {
+        if (b[rr * 8 + cc] === '.') continue;
+        if (is(rr, cc, t) || is(rr, cc, 'q')) return true;
+        break;
+      }
+  return false;
+}
+const inCheck = (s, w = s.w) => attacked(s, s.b.indexOf(w ? 'K' : 'k'), !w);
+
+function pseudo(s) {
+  const out = [], b = s.b, w = s.w;
+  const add = (f, t, x) => out.push(Object.assign({ f, t }, x));
+  for (let f = 0; f < 64; f++) {
+    if (!own(b[f], w)) continue;
+    const p = b[f].toLowerCase(), r = f >> 3, c = f & 7;
+    if (p === 'p') {
+      const d = w ? -1 : 1, nr = r + d;
+      const push = (t, x) => {
+        if (nr === 0 || nr === 7) for (const pr of 'qrbn') add(f, t, { pr }); else add(f, t, x);
+      };
+      if (b[nr * 8 + c] === '.') {
+        push(nr * 8 + c);
+        if (r === (w ? 6 : 1) && b[(r + 2 * d) * 8 + c] === '.') add(f, (r + 2 * d) * 8 + c, { dbl: true });
+      }
+      for (const dc of [-1, 1]) {
+        if (!on(nr, c + dc)) continue;
+        const t = nr * 8 + c + dc;
+        if (own(b[t], !w)) push(t);
+        else if (t === s.e) add(f, t, { ep: true });
+      }
+      continue;
+    }
+    const dirs = p === 'n' ? N : p === 'b' ? D : p === 'r' ? O : A;
+    const slide = p === 'b' || p === 'r' || p === 'q';
+    for (const [dr, dc] of dirs)
+      for (let rr = r + dr, cc = c + dc; on(rr, cc); rr += dr, cc += dc) {
+        const t = rr * 8 + cc;
+        if (own(b[t], w)) break;
+        add(f, t);
+        if (!slide || b[t] !== '.') break;
+      }
+    if (p === 'k') {
+      const home = w ? 60 : 4, rook = w ? 'R' : 'r';
+      if (f !== home || attacked(s, home, !w)) continue;
+      if (s.c.includes(w ? 'K' : 'k') && b[home + 3] === rook && b[home + 1] === '.' && b[home + 2] === '.' && !attacked(s, home + 1, !w))
+        add(f, home + 2, { castle: [home + 3, home + 1] });
+      if (s.c.includes(w ? 'Q' : 'q') && b[home - 4] === rook && b[home - 1] === '.' && b[home - 2] === '.' && b[home - 3] === '.' && !attacked(s, home - 1, !w))
+        add(f, home - 2, { castle: [home - 4, home - 1] });
+    }
+  }
+  return out;
+}
+
+const LOST = { 60: 'KQ', 63: 'K', 56: 'Q', 4: 'kq', 7: 'k', 0: 'q' };
+function apply(s, m) {
+  const b = s.b.slice(), p = b[m.f], cap = b[m.t] !== '.' || m.ep;
+  b[m.t] = m.pr ? (s.w ? m.pr.toUpperCase() : m.pr) : p;
+  b[m.f] = '.';
+  if (m.ep) b[m.t + (s.w ? 8 : -8)] = '.';
+  if (m.castle) { b[m.castle[1]] = b[m.castle[0]]; b[m.castle[0]] = '.'; }
+  let c = s.c;
+  for (const sq of [m.f, m.t]) if (LOST[sq]) for (const x of LOST[sq]) c = c.replace(x, '');
+  return { b, w: !s.w, c, e: m.dbl ? (m.f + m.t) / 2 : -1, h: cap || p.toLowerCase() === 'p' ? 0 : s.h + 1 };
+}
+const legal = s => pseudo(s).filter(m => !inCheck(apply(s, m), s.w));
+// Khóa vị trí: chỉ tính ô bắt tốt qua đường khi thực sự bắt được
+const key = s => s.b.join('') + s.w + s.c + (s.e >= 0 && legal(s).some(m => m.ep) ? s.e : '-');
+
+function result(s, history) {
+  if (!legal(s).length) return inCheck(s) ? 'mate' : 'stalemate';
+  if (s.h >= 100) return 'fifty';
+  const k = key(s);
+  if (history.filter(x => key(x) === k).length >= 2) return 'repeat';
+  const rest = s.b.map((p, i) => ({ p: p.toLowerCase(), i })).filter(x => x.p !== '.' && x.p !== 'k');
+  if (!rest.length || (rest.length === 1 && 'bn'.includes(rest[0].p)) ||
+      (rest.every(x => x.p === 'b') && new Set(rest.map(x => ((x.i >> 3) + x.i) & 1)).size === 1)) return 'material';
+  return null;
+}
+
+// ---------- AI ----------
+const VAL = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+function evaluate(s) {
+  let score = 0, heavy = 0;
+  for (const p of s.b) if ('qrbnQRBN'.includes(p)) heavy += VAL[p.toLowerCase()];
+  const end = heavy <= 2600;
+  for (let i = 0; i < 64; i++) {
+    const p = s.b[i];
+    if (p === '.') continue;
+    const w = isW(p), t = p.toLowerCase(), r = w ? i >> 3 : 7 - (i >> 3), c = i & 7;
+    const center = 6 - Math.abs(2 * r - 7) / 2 - Math.abs(2 * c - 7) / 2;
+    let v = VAL[t];
+    if (t === 'p') v += (6 - r) * (end ? 14 : 5) + (c === 3 || c === 4 ? (6 - r) * 5 : 0);
+    else if (t === 'n') v += center * 9 - 25;
+    else if (t === 'b') v += center * 5 - (r === 7 ? 15 : 0);
+    else if (t === 'r') v += r === 1 ? 20 : 0;
+    else if (t === 'q') v += center * 2;
+    else v += end ? center * 10 : (r === 7 ? 20 : -30) + (c < 3 || c > 5 ? 20 : -10);
+    score += w ? v : -v;
+  }
+  return s.w ? score : -score;
+}
+const weight = (s, m) => {
+  const v = s.b[m.t] === '.' ? 0 : VAL[s.b[m.t].toLowerCase()] * 10 - VAL[s.b[m.f].toLowerCase()] + 10000;
+  return v + (m.pr === 'q' ? 9000 : 0);
+};
+const order = (s, ms) => ms.sort((a, b) => weight(s, b) - weight(s, a));
+
+let deadline = 0, nodes = 0;
+const TIMEOUT = {};
+function tick() { if ((++nodes & 255) === 0 && Date.now() > deadline) throw TIMEOUT; }
+
+function quiesce(s, a, b) {
+  tick();
+  const stand = evaluate(s);
+  if (stand >= b) return b;
+  if (stand > a) a = stand;
+  for (const m of order(s, pseudo(s).filter(m => s.b[m.t] !== '.' || m.ep || m.pr === 'q'))) {
+    const n = apply(s, m);
+    if (inCheck(n, s.w)) continue;
+    const v = -quiesce(n, -b, -a);
+    if (v >= b) return b;
+    if (v > a) a = v;
+  }
+  return a;
+}
+function search(s, depth, a, b, ply, q) {
+  tick();
+  if (s.h >= 100) return 0;
+  const check = inCheck(s);
+  if (depth <= 0 && !check) return q ? quiesce(s, a, b) : evaluate(s);
+  if (ply > 12) return evaluate(s);
+  let any = false;
+  for (const m of order(s, pseudo(s))) {
+    const n = apply(s, m);
+    if (inCheck(n, s.w)) continue;
+    any = true;
+    const v = -search(n, depth - 1, -b, -a, ply + 1, q);
+    if (v >= b) return b;
+    if (v > a) a = v;
+  }
+  if (!any) return check ? -100000 + ply : 0;
+  return a;
+}
+
+// random: tỉ lệ đi bừa; noise: sai số khi chọn nước; q: tính hết chuỗi ăn quân
+const LEVELS = [
+  { name: 'Tập chơi', depth: 1, random: 0.6, noise: 120, q: false, time: 500 },
+  { name: 'Dễ', depth: 1, random: 0.2, noise: 80, q: false, time: 500 },
+  { name: 'Trung bình', depth: 2, random: 0, noise: 40, q: false, time: 1000 },
+  { name: 'Khá', depth: 2, random: 0, noise: 10, q: true, time: 1500 },
+  { name: 'Khó', depth: 3, random: 0, noise: 0, q: true, time: 3000 },
+  { name: 'Rất khó', depth: 6, random: 0, noise: 0, q: true, time: 5000 },
+];
+function bestMove(s, level, history = []) {
+  const L = LEVELS[level], moves = order(s, legal(s));
+  if (Math.random() < L.random) return moves[Math.floor(Math.random() * moves.length)];
+  const seen = new Set(history.map(key));
+  deadline = Date.now() + L.time;
+  let best = moves[0];
+  try {
+    for (let d = 1; d <= L.depth; d++) {
+      let top = -Infinity, pick = null;
+      for (const m of moves) {
+        const n = apply(s, m);
+        const floor = L.noise || top === -Infinity ? -Infinity : top;
+        let v = seen.has(key(n)) ? 0 : -search(n, d - 1, -Infinity, -floor, 1, L.q);
+        if (L.noise && Math.abs(v) < 90000) v += Math.random() * L.noise;
+        if (v > top) { top = v; pick = m; }
+      }
+      best = pick;
+      moves.splice(moves.indexOf(pick), 1);
+      moves.unshift(pick);
+    }
+  } catch (e) { if (e !== TIMEOUT) throw e; }
+  return best;
+}
+if (typeof module !== 'undefined') module.exports = { fromFEN, START, legal, apply, result, inCheck, bestMove, LEVELS };
+
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+let state, hist, lasts, sel, human, flipped, timer = null;
+LEVELS.forEach((l, i) => $('level').add(new Option('Mức ' + (i + 1) + ': ' + l.name, i)));
+$('level').value = 2;
+
+function render() {
+  const res = result(state, hist), last = lasts[lasts.length - 1], targets = sel === null ? [] : legal(state).filter(m => m.f === sel);
+  $('board').innerHTML = '';
+  for (let i = 0; i < 64; i++) {
+    const q = flipped ? 63 - i : i, p = state.b[q], el = document.createElement('div');
+    let cls = 'sq ' + (((q >> 3) + q) % 2 ? 'd' : 'l');
+    if (last && (last.f === q || last.t === q)) cls += ' last';
+    if (sel === q) cls += ' sel';
+    if (p === (state.w ? 'K' : 'k') && inCheck(state)) cls += ' chk';
+    if (targets.some(m => m.t === q)) cls += p === '.' ? ' dot' : ' cap';
+    el.className = cls;
+    el.dataset.sq = q;
+    if (p !== '.') {
+      const s = document.createElement('span');
+      s.className = p < 'a' ? 'w' : 'b';
+      s.textContent = GLYPH[p.toLowerCase()] + '︎';
+      el.appendChild(s);
+    }
+    el.onclick = () => click(q);
+    $('board').appendChild(el);
+  }
+  const mine = state.w === (human === 'w');
+  const DRAWS = { stalemate: 'Hòa: hết nước đi', fifty: 'Hòa: luật 50 nước', repeat: 'Hòa: lặp lại 3 lần', material: 'Hòa: không đủ quân chiếu hết' };
+  $('status').textContent = res === 'mate' ? (mine ? 'Chiếu hết! Bạn thua.' : 'Chiếu hết! Bạn thắng!')
+    : res ? DRAWS[res] : (mine ? 'Lượt của bạn' : 'AI đang suy nghĩ...') + (inCheck(state) ? ' - Đang bị chiếu!' : '');
+}
+function play(m) {
+  hist.push(state); lasts.push(m); state = apply(state, m); sel = null;
+  render(); think();
+}
+function think() {
+  if (state.w === (human === 'w') || result(state, hist)) return;
+  timer = setTimeout(() => { const m = bestMove(state, +$('level').value, hist); timer = null; play(m); }, 200);
+}
+function click(q) {
+  if (state.w !== (human === 'w') || result(state, hist)) return;
+  const ms = sel === null ? [] : legal(state).filter(m => m.f === sel && m.t === q);
+  if (ms.length > 1) return choose(ms);
+  if (ms.length) return play(ms[0]);
+  sel = state.b[q] !== '.' && (state.b[q] < 'a') === state.w ? q : null;
+  render();
+}
+function choose(ms) {
+  const box = $('promo');
+  box.innerHTML = '';
+  ms.forEach(m => {
+    const b = document.createElement('button');
+    b.textContent = GLYPH[m.pr] + '︎';
+    b.onclick = () => { box.style.display = 'none'; play(m); };
+    box.appendChild(b);
+  });
+  box.style.display = 'flex';
+}
+function newGame() {
+  clearTimeout(timer);
+  state = fromFEN(START); hist = []; lasts = []; sel = null;
+  human = $('side').value; flipped = human === 'b';
+  render(); think();
+}
+$('new').onclick = newGame;
+$('side').onchange = newGame;
+$('flip').onclick = () => { flipped = !flipped; render(); };
+$('undo').onclick = () => {
+  // Lùi về lượt gần nhất của người chơi
+  let i = hist.length - 1;
+  while (i >= 0 && hist[i].w !== (human === 'w')) i--;
+  if (i < 0) return;
+  clearTimeout(timer);
+  state = hist[i]; hist.length = i; lasts.length = i; sel = null;
+  render();
+};
+newGame();
+</script>
+</body>
+</html>
